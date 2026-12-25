@@ -45,6 +45,11 @@ class Store:
                 digest TEXT NOT NULL, result TEXT,
                 PRIMARY KEY(owner, operation, key)
             );
+            CREATE TABLE IF NOT EXISTS completions (
+                event_id TEXT PRIMARY KEY, owner TEXT NOT NULL, vm_id TEXT NOT NULL,
+                job_id TEXT NOT NULL, event TEXT NOT NULL,
+                cancelled INTEGER NOT NULL DEFAULT 0, payload TEXT
+            );
         """)
         columns = {r["name"] for r in self.db.execute("PRAGMA table_info(workspaces)")}
         if "images" not in columns:
@@ -175,3 +180,47 @@ class Store:
                 "UPDATE receipts SET result=? WHERE owner=? AND operation=? AND key=?",
                 (json.dumps(result), owner, operation, key),
             )
+
+    # Completion events hold a delivery credential; this table is their only home.
+
+    def add_wait(self, owner, vm_id, job_id, event):
+        with self.transaction() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO completions (event_id, owner, vm_id, job_id, event)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (event["event_id"], owner, vm_id, job_id, json.dumps(event)),
+            )
+
+    def waits(self, vm_id=None):
+        query, args = "SELECT * FROM completions", ()
+        if vm_id is not None:
+            query, args = query + " WHERE vm_id=?", (vm_id,)
+        with self.transaction() as db:
+            rows = [dict(r) for r in db.execute(query, args)]
+        for row in rows:
+            row["event"] = json.loads(row["event"])
+            row["payload"] = None if row["payload"] is None else json.loads(row["payload"])
+        return rows
+
+    def count_waits(self, owner):
+        with self.transaction() as db:
+            return db.execute(
+                "SELECT COUNT(*) FROM completions WHERE owner=?", (owner,)
+            ).fetchone()[0]
+
+    def cancel_waits(self, vm_id, job_id):
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE completions SET cancelled=1 WHERE vm_id=? AND job_id=?", (vm_id, job_id)
+            )
+
+    def settle_wait(self, event_id, payload):
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE completions SET payload=? WHERE event_id=?",
+                (json.dumps(payload), event_id),
+            )
+
+    def drop_wait(self, event_id):
+        with self.transaction() as db:
+            db.execute("DELETE FROM completions WHERE event_id=?", (event_id,))

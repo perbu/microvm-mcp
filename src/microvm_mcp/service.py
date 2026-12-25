@@ -10,6 +10,7 @@ from jsonschema import Draft202012Validator
 
 from .broker import MAX_ATTACHED, BrokerAcceptor, BrokerPipe
 from .catalog import tools
+from .completion import Completions
 from .errors import ServiceError
 from .streams import RESERVED_PORTS, Stream, port_ranges
 
@@ -32,6 +33,7 @@ class Service:
         max_streams_per_workspace=8,
         max_streams_per_vm=4,
         stream_rate_bytes=32 * 1024**2,
+        completion=None,
     ):
         if not 1 <= max_vms <= 64:
             raise ValueError("max_vms must be between 1 and 64")
@@ -40,6 +42,7 @@ class Service:
         if type(stream_rate_bytes) is not int or stream_rate_bytes < 0:
             raise ValueError("stream_rate_bytes must be a non-negative integer (0: unlimited)")
         self.store, self.backend, self.max_vms = store, backend, max_vms
+        self.completions = Completions(store, completion)
         self.max_memory_mib = max_memory_mib
         self.max_storage_bytes = max_storage_bytes
         self.stream_ports = port_ranges(stream_ports)
@@ -91,7 +94,8 @@ class Service:
         result["streams"] = len(self.streams.get(vm["id"], ()))
         return result
 
-    def call(self, token, name, args):
+    def call(self, token, name, args, events=()):
+        """`events` holds the values of the request's completion header."""
         grant = self.store.authenticate(token)
         if name not in self.by_name:
             raise ServiceError("unknown_tool", "Unknown tool", 404)
@@ -130,7 +134,14 @@ class Service:
         with lock:
             # Recheck after waiting for a long operation, including token revocation.
             self.store.authenticate(token)
+            event = self.completions.parse(events) if name == "vm_exec" else None
+            if event is not None:
+                self.completions.admit(grant["id"])
             result = self.operate(vm, name, args)
+            if event is not None:
+                # Also for a retried request, whose client may have given up the first
+                # event. A job that ended meanwhile is reported at the next sweep.
+                self.store.add_wait(grant["id"], vm_id, result["job_id"], event)
         LOG.info("operation=%s workspace=%s vm=%s", name, grant["id"], vm_id)
         return result
 
@@ -547,6 +558,9 @@ class Service:
             self.store.finish(vm["owner"], operation, args["request_id"], result)
             return result
         result = self.backend.guest(vm, name.removeprefix("vm_"), args)
+        if name == "vm_job_cancel" and result.get("state") == "running":
+            # The guest reports a killed job like one that failed.
+            self.store.cancel_waits(vm["id"], args["job_id"])
         if "job_id" in args and result.get("state") == "completed":
             self.retire_broker(vm, args["job_id"], "job finished")
         return result
@@ -554,10 +568,15 @@ class Service:
     def sweep(self):
         with self.guard:
             entries = [(v, self.locks[v["id"]]) for v in self.vms.values()]
+        waiting = {w["vm_id"] for w in self.store.waits() if w["payload"] is None}
         for vm, lock in entries:
             if not lock.acquire(blocking=False):
                 continue
             try:
+                if vm["id"] in waiting:
+                    if vm["state"] == "running":
+                        self.refresh(vm)
+                    self.completions.settle(vm["id"], vm)
                 if vm["state"] != "running":
                     continue
                 now = time.monotonic()
@@ -578,13 +597,17 @@ class Service:
                 if time.time() - vm["last_activity"] >= vm["idle_seconds"]:
                     self.suspend(vm, vm["idle_mode"])
             except Exception:
-                LOG.exception("idle suspension failed for vm=%s", vm["id"])
+                LOG.exception("sweep failed for vm=%s", vm["id"])
             finally:
                 lock.release()
+        self.completions.deliver_due()
 
     def watch(self):
         while not self.stopping.wait(1):
-            self.sweep()
+            try:
+                self.sweep()
+            except Exception:
+                LOG.exception("sweep failed")
 
     def close(self):
         self.stopping.set()

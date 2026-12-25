@@ -416,6 +416,61 @@ microvm-mcp attach ... --port 5002 --ignore-stdin-eof < /dev/null > out.bin
 
 It exits 0 when the guest closes normally and 1 on refusal or any other close.
 
+## Job completion events
+
+A client can be told that a job has ended instead of polling for it. It sends a
+one-time event with the `vm_exec` request, in one HTTP header, over MCP or plain
+HTTP. The operator turns this on and names the only place that events may go to:
+
+```toml
+[completion]
+url = "https://router.example.com"
+token_file = "/etc/microvm-mcp/completion.token"  # optional
+header = "X-Completion-Event"                     # default
+```
+
+The header holds a JSON object of at most 4 KiB:
+
+```json
+{"version": 1, "url": "https://router.example.com/v1/sessions/s1/deliver",
+ "event_id": "...", "source": "tool", "capability": "...",
+ "commit_by_unix_ms": 1798761600000, "expires_at_unix_ms": 1798765200000}
+```
+
+When the job ends, the service posts this to `url`, with the token of `token_file`
+as a bearer token:
+
+```json
+{"event_id": "...", "source": "tool", "capability": "...",
+ "input": {"vm_id": "...", "job_id": "...", "outcome": "succeeded",
+           "exit_code": 0, "output_truncated": false}}
+```
+
+`outcome` is `succeeded`, `failed` (a nonzero exit code), `timed_out`, `cancelled`
+(`vm_job_cancel` killed it) or `lost` (the VM was destroyed, or the service crashed
+while the job ran). The job's output is not included; read it with `vm_job_output`.
+
+- **Refusals start no job.** A malformed event is 400, a URL outside `url` is 403,
+  and any event without a `[completion]` table is 409 `completion_unavailable`. A
+  workspace can have 256 unreported events.
+- **Answers.** 2xx ends the event. So do 401 `invalid_capability`, 403
+  `session_quarantined`, 422 `turn_cancelled`, and 404 `no_such_subscription` after
+  `commit_by_unix_ms`; the code is the `error` field of the JSON answer. Another 400,
+  413 or 422 is tried ten times. Everything else is retried until
+  `expires_at_unix_ms`, with pauses from one second to five minutes. Redirects are
+  not followed.
+- **At least once.** Events and outcomes are kept in the state database, so they
+  survive a restart. The receiver must recognize a repeated `event_id`.
+- **Suspension.** Waiting for a job does not wake a VM. A job in a VM that was
+  suspended by force is reported after the VM resumes and the job ends.
+- **Retries of a request.** A `vm_exec` that repeats a `request_id` starts nothing new,
+  but its event is reported too.
+- **Secrecy.** The capability is stored only in the state database, and is not in
+  receipts, VM status or logs. Keep `token_file` readable by the service only.
+
+The service looks for ended jobs once a second. If the guest cannot be reached, it
+reports nothing, so the client needs a deadline of its own.
+
 ## Job broker pipe
 
 `vm_exec` accepts an optional `broker_pipe_token`: a one-time unguessable token

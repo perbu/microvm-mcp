@@ -21,7 +21,8 @@ spec:
         - port: 8443
           protocol: TCP
   egress:
-    # Public IPv4 only. The service itself needs no egress; the guests resolve
+    # Public IPv4 only. The service itself needs no egress, except to the URL of
+    # a [completion] table: add a rule if that is a private address. The guests resolve
     # through 1.1.1.1, which this rule permits. No IPv6 rule: guests have none.
     - to:
         - ipBlock:
