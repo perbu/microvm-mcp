@@ -163,6 +163,7 @@ def main():
                 max_vms=config.get("max_vms", 16),
                 max_memory_mib=config.get("max_memory_mib", 16384),
                 max_storage_bytes=config.get("max_storage_gib", 64) * 1024**3,
+                completion=config.get("completion"),
                 **stream_settings(config),
             )
             # Clean up leftover live VMMs by cgroup before accepting requests.

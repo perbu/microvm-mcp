@@ -21,6 +21,7 @@ from .errors import ServiceError
 from .streams import CHUNK, Rate
 
 TOKEN = contextvars.ContextVar("workspace_credential")
+EVENTS = contextvars.ContextVar("completion_events", default=())
 LOG = logging.getLogger(__name__)
 MAX_BODY = 256 * 1024
 # Client frames above this close the stream; the attach client sends CHUNK-sized frames.
@@ -103,16 +104,21 @@ class AccessBoundary:
             return await receive()
 
         reset = TOKEN.set(token)
+        events = tuple(request.headers.getlist(self.service.completions.header))
+        reset_events = EVENTS.set(events)
         try:
             return await self.app(scope, bounded_receive, send)
         finally:
+            EVENTS.reset(reset_events)
             TOKEN.reset(reset)
 
 
 def create_app(service, allowed_hosts):
     async def dispatch(name, args):
         try:
-            return await anyio.to_thread.run_sync(service.call, TOKEN.get(), name, args)
+            return await anyio.to_thread.run_sync(
+                service.call, TOKEN.get(), name, args, EVENTS.get()
+            )
         except ServiceError:
             raise
         except Exception:

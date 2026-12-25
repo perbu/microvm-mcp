@@ -24,6 +24,13 @@ port = 8090
 # pypi = "http://192.0.2.10:3141/root/pypi/+simple/"
 # npm = "http://192.0.2.10:4873/"
 
+# Report the end of a job to a client that sends a completion event with vm_exec
+# (README.md, "Job completion events"). Without this table such requests are refused.
+# [completion]
+# url = "https://router.example.com"          # events may only name URLs below it
+# token_file = "/etc/microvm-mcp/completion.token"  # optional bearer token, mode 0600
+# header = "X-Completion-Event"               # the request header that carries the event
+
 # One table per bootable image; microvm-mcp-install-image prints it. rootfs and
 # kernel default to <state_dir>/images/<id>/rootfs.ext4 and vmlinux.
 [images.debian-13-dev-v1]
